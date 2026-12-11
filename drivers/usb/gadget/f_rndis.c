@@ -117,6 +117,20 @@ static unsigned int bitrate(struct usb_gadget *g)
 #define STATUS_BYTECOUNT		8	/* 8 bytes data */
 
 
+/* interface association descriptor for Windows 10/11 RNDIS6 auto-bind */
+
+static struct usb_interface_assoc_descriptor rndis_iad_descriptor __initdata = {
+	.bLength =		sizeof rndis_iad_descriptor,
+	.bDescriptorType =	USB_DT_INTERFACE_ASSOCIATION,
+
+	/* .bFirstInterface = DYNAMIC */
+	.bInterfaceCount =	2,
+	.bFunctionClass =	USB_CLASS_MISC, /* 0xEF */
+	.bFunctionSubClass =	0x04,           /* RNDIS */
+	.bFunctionProtocol =	0x01,           /* RNDIS over Ethernet */
+	.iFunction =		0,
+};
+
 /* interface descriptor: */
 
 static struct usb_interface_descriptor rndis_control_intf __initdata = {
@@ -126,9 +140,9 @@ static struct usb_interface_descriptor rndis_control_intf __initdata = {
 	/* .bInterfaceNumber = DYNAMIC */
 	/* status endpoint is optional; this could be patched later */
 	.bNumEndpoints =	1,
-	.bInterfaceClass =	USB_CLASS_COMM,
-	.bInterfaceSubClass =   USB_CDC_SUBCLASS_ACM,
-	.bInterfaceProtocol =   USB_CDC_ACM_PROTO_VENDOR,
+	.bInterfaceClass =	USB_CLASS_MISC, /* 0xEF */
+	.bInterfaceSubClass =	0x04,           /* RNDIS */
+	.bInterfaceProtocol =	0x01,           /* RNDIS over Ethernet */
 	/* .iInterface = DYNAMIC */
 };
 
@@ -208,7 +222,8 @@ static struct usb_endpoint_descriptor fs_out_desc __initdata = {
 };
 
 static struct usb_descriptor_header *eth_fs_function[] __initdata = {
-	/* control interface matches ACM, not Ethernet */
+	(struct usb_descriptor_header *) &rndis_iad_descriptor,
+	/* control interface matches RNDIS over Ethernet */
 	(struct usb_descriptor_header *) &rndis_control_intf,
 	(struct usb_descriptor_header *) &header_desc,
 	(struct usb_descriptor_header *) &call_mgmt_descriptor,
@@ -252,7 +267,8 @@ static struct usb_endpoint_descriptor hs_out_desc __initdata = {
 };
 
 static struct usb_descriptor_header *eth_hs_function[] __initdata = {
-	/* control interface matches ACM, not Ethernet */
+	(struct usb_descriptor_header *) &rndis_iad_descriptor,
+	/* control interface matches RNDIS over Ethernet */
 	(struct usb_descriptor_header *) &rndis_control_intf,
 	(struct usb_descriptor_header *) &header_desc,
 	(struct usb_descriptor_header *) &call_mgmt_descriptor,
@@ -288,10 +304,14 @@ static struct usb_gadget_strings *rndis_strings[] = {
 
 static struct sk_buff *rndis_add_header(struct sk_buff *skb)
 {
-	skb = skb_realloc_headroom(skb, sizeof(struct rndis_packet_msg_type));
-	if (skb)
-		rndis_add_hdr(skb);
-	return skb;
+	struct sk_buff *skb2;
+
+	/* Guarantee 1 extra tailroom byte so u_ether can safely append a 0x00
+	 * short-packet terminator when (length % 512) == 0 per Windows RNDIS 1.0 spec. */
+	skb2 = skb_copy_expand(skb, sizeof(struct rndis_packet_msg_type), 1, GFP_ATOMIC);
+	if (skb2)
+		rndis_add_hdr(skb2);
+	return skb2;
 }
 
 static void rndis_response_available(void *_rndis)
@@ -583,6 +603,7 @@ rndis_bind(struct usb_configuration *c, struct usb_function *f)
 		goto fail;
 	rndis->ctrl_id = status;
 
+	rndis_iad_descriptor.bFirstInterface = status;
 	rndis_control_intf.bInterfaceNumber = status;
 	rndis_union_desc.bMasterInterface0 = status;
 

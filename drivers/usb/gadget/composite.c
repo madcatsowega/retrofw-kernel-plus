@@ -729,6 +729,19 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
 				value = min(w_length, (u16) value);
 			break;
 		case USB_DT_STRING:
+#ifdef G_ETHER_MS_OS_DESC
+			if ((w_value & 0xff) == 0xee) {
+				static const u8 ms_os_str[18] = {
+					0x12, 0x03,
+					'M', 0, 'S', 0, 'F', 0, 'T', 0,
+					'1', 0, '0', 0, '0', 0,
+					0xcd, 0x00
+				};
+				value = min(w_length, (u16) sizeof(ms_os_str));
+				memcpy(req->buf, ms_os_str, value);
+				break;
+			}
+#endif
 			value = get_string(cdev, req->buf,
 					w_index, w_value & 0xff);
 			if (value >= 0)
@@ -795,6 +808,31 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
 		break;
 	default:
 unknown:
+#ifdef G_ETHER_MS_OS_DESC
+		/* Microsoft OS 1.0 Extended Compat ID Descriptor (RNDIS / 5162001) */
+		if ((ctrl->bRequestType & (USB_DIR_IN | USB_TYPE_MASK))
+				== (USB_DIR_IN | USB_TYPE_VENDOR)
+				&& ctrl->bRequest == 0xcd) {
+			if (w_index == 0x0004) {
+				static const u8 ms_os_compat[40] = {
+					0x28, 0x00, 0x00, 0x00,
+					0x00, 0x01,
+					0x04, 0x00,
+					0x01,
+					0, 0, 0, 0, 0, 0, 0,
+					0x00,
+					0x01,
+					'R', 'N', 'D', 'I', 'S', 0, 0, 0,
+					'5', '1', '6', '2', '0', '0', '1', 0,
+					0, 0, 0, 0, 0, 0
+				};
+				value = min(w_length, (u16) sizeof(ms_os_compat));
+				memcpy(req->buf, ms_os_compat, value);
+				break;
+			}
+			goto done;
+		}
+#endif
 		VDBG(cdev,
 			"non-core control req%02x.%02x v%04x i%04x l%d\n",
 			ctrl->bRequestType, ctrl->bRequest,
@@ -809,7 +847,7 @@ unknown:
 		 * in config 0, etc.
 		 */
 		if ((ctrl->bRequestType & USB_RECIP_MASK)
-				== USB_RECIP_INTERFACE) {
+				== USB_RECIP_INTERFACE && cdev->config) {
 			f = cdev->config->interface[intf];
 			if (f && f->setup)
 				value = f->setup(f, ctrl);

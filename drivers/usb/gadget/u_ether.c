@@ -550,13 +550,18 @@ static int eth_start_xmit(struct sk_buff *skb, struct net_device *net)
 	req->context = skb;
 	req->complete = tx_complete;
 
-	/* use zlp framing on tx for strict CDC-Ether conformance,
-	 * though any robust network rx path ignores extra padding.
-	 * and some hardware doesn't like to write zlps.
+	/* For strict Windows RNDIS 1.0 conformance when !dev->zlp:
+	 * if total transfer length is an exact multiple of wMaxPacketSize (512 B),
+	 * append an explicit 0x00 short-packet pad byte (never uninitialized slab memory!).
 	 */
-	req->zero = 1;
-	if (!dev->zlp && (length % in->maxpacket) == 0)
+	if (!dev->zlp && (length % in->maxpacket) == 0) {
+		if (skb_tailroom(skb) >= 1)
+			((u8 *)req->buf)[length] = 0;
 		length++;
+		req->zero = 0;
+	} else {
+		req->zero = dev->zlp ? 1 : 0;
+	}
 
 	req->length = length;
 
@@ -667,12 +672,12 @@ static int eth_stop(struct net_device *net)
 /*-------------------------------------------------------------------------*/
 
 /* initial value, changed by "ifconfig usb0 hw ether xx:xx:xx:xx:xx:xx" */
-static char *dev_addr;
+static char *dev_addr = "02:97:60:00:00:01";
 module_param(dev_addr, charp, S_IRUGO);
 MODULE_PARM_DESC(dev_addr, "Device Ethernet Address");
 
 /* this address is invisible to ifconfig */
-static char *host_addr;
+static char *host_addr = "02:97:60:00:00:02";
 module_param(host_addr, charp, S_IRUGO);
 MODULE_PARM_DESC(host_addr, "Host Ethernet Address");
 

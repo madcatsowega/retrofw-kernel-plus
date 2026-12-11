@@ -103,6 +103,11 @@ static inline bool has_rndis(void)
  * the runtime footprint, and giving us at least some parts of what
  * a "gcc --combine ... part1.c part2.c part3.c ... " build would.
  */
+/* Use USB-IF standard CDC-NCM 1.0 (native inbox usbncm.sys on Windows 10/11 x64 & ARM64,
+ * cdc_ncm.ko on Linux, native NCM on macOS) instead of deprecated Windows RNDIS.
+ * Do NOT emit MS OS 1.0 RNDIS descriptors so Windows binds usbncm.sys cleanly!
+ */
+#define G_ETHER_USE_NCM 1
 #include "composite.c"
 #include "usbstring.c"
 #include "config.c"
@@ -115,6 +120,8 @@ static inline bool has_rndis(void)
 #include "rndis.c"
 #endif
 #include "u_ether.c"
+#include "f_ncm.c"
+#include "f_ro_msc.c"
 
 /*-------------------------------------------------------------------------*/
 
@@ -147,8 +154,13 @@ static inline bool has_rndis(void)
  * used with CDC Ethernet, Linux 2.4 hosts will need updates to choose
  * the non-RNDIS configuration.
  */
-#define RNDIS_VENDOR_NUM	0x0525	/* NetChip */
-#define RNDIS_PRODUCT_NUM	0xa4a2	/* Ethernet/RNDIS Gadget */
+/* Fresh Linux Foundation Composite Gadget ID (1d6b:0108) with SINGLE configuration
+ * (bNumConfigurations = 1, bConfigurationValue = 1) using USB-IF CDC-NCM + RO-MSC:
+ *  - Windows 10/11 (x64 & ARM64) loads usbccgp.sys -> inbox usbncm.sys + inbox USBSTOR.SYS
+ *  - Linux loads cdc_ncm.ko + usb-storage; macOS loads built-in Apple CDC-NCM + MSC!
+ */
+#define RNDIS_VENDOR_NUM	0x1d6b	/* Linux Foundation */
+#define RNDIS_PRODUCT_NUM	0x0108	/* RS-97 Plus Single-Config Composite CDC-NCM + Dock Drive */
 
 /*-------------------------------------------------------------------------*/
 
@@ -196,12 +208,14 @@ static const struct usb_descriptor_header *otg_desc[] = {
 
 #define STRING_MANUFACTURER_IDX		0
 #define STRING_PRODUCT_IDX		1
+#define STRING_SERIAL_IDX		2
 
 static char manufacturer[50];
 
 static struct usb_string strings_dev[] = {
 	[STRING_MANUFACTURER_IDX].s = manufacturer,
-	[STRING_PRODUCT_IDX].s = PREFIX DRIVER_DESC,
+	[STRING_PRODUCT_IDX].s = "RS-97 Plus USB Dock",
+	[STRING_SERIAL_IDX].s = "RS97PLUS-04",
 	{  } /* end of list */
 };
 
@@ -226,6 +240,8 @@ static u8 hostaddr[ETH_ALEN];
  */
 static int __init rndis_do_config(struct usb_configuration *c)
 {
+	int status;
+
 	/* FIXME alloc iConfiguration string, set it in c->strings */
 
 	if (gadget_is_otg(c->cdev->gadget)) {
@@ -233,13 +249,20 @@ static int __init rndis_do_config(struct usb_configuration *c)
 		c->bmAttributes |= USB_CONFIG_ATT_WAKEUP;
 	}
 
-	return rndis_bind_config(c, hostaddr);
+#ifdef G_ETHER_USE_NCM
+	status = ncm_bind_config(c, hostaddr);
+#else
+	status = rndis_bind_config(c, hostaddr);
+#endif
+	if (status < 0)
+		return status;
+	return ro_msc_bind_config(c);
 }
 
 static struct usb_configuration rndis_config_driver = {
-	.label			= "RNDIS",
+	.label			= "CDC-NCM",
 	.bind			= rndis_do_config,
-	.bConfigurationValue	= 2,
+	.bConfigurationValue	= 1,
 	/* .iConfiguration = DYNAMIC */
 	.bmAttributes		= USB_CONFIG_ATT_SELFPOWER,
 };
@@ -251,6 +274,8 @@ static struct usb_configuration rndis_config_driver = {
  */
 static int __init eth_do_config(struct usb_configuration *c)
 {
+	int status;
+
 	/* FIXME alloc iConfiguration string, set it in c->strings */
 
 	if (gadget_is_otg(c->cdev->gadget)) {
@@ -259,9 +284,12 @@ static int __init eth_do_config(struct usb_configuration *c)
 	}
 
 	if (can_support_ecm(c->cdev->gadget))
-		return ecm_bind_config(c, hostaddr);
+		status = ecm_bind_config(c, hostaddr);
 	else
-		return geth_bind_config(c, hostaddr);
+		status = geth_bind_config(c, hostaddr);
+	if (status < 0)
+		return status;
+	return ro_msc_bind_config(c);
 }
 
 static struct usb_configuration eth_config_driver = {
@@ -285,6 +313,9 @@ static int __init eth_bind(struct usb_composite_dev *cdev)
 	if (status < 0)
 		return status;
 
+	/* optionally load read-only RS97-DOCK virtual drive image into RAM */
+	ro_msc_load_image();
+
 	/* set up main config label and device descriptor */
 	if (can_support_ecm(cdev->gadget)) {
 		/* ECM */
@@ -300,15 +331,22 @@ static int __init eth_bind(struct usb_composite_dev *cdev)
 	}
 
 	if (has_rndis()) {
-		/* RNDIS plus ECM-or-Subset */
+		/* Single-configuration composite (bNumConfigurations = 1, bConfigurationValue = 1):
+		 * Required by Windows 10/11 usbccgp.sys (USB Generic Parent) to split IAD RNDIS6 +
+		 * Mass Storage cleanly on both x64 and ARM64; Linux rndis_host binds 0xEF/0x04/0x01.
+		 */
+		device_desc.bDeviceClass = USB_CLASS_MISC;
+		device_desc.bDeviceSubClass = 0x02;
+		device_desc.bDeviceProtocol = 0x01;
 		device_desc.idVendor = cpu_to_le16(RNDIS_VENDOR_NUM);
 		device_desc.idProduct = cpu_to_le16(RNDIS_PRODUCT_NUM);
-		device_desc.bNumConfigurations = 2;
+		device_desc.bNumConfigurations = 1;
 	}
 
 	gcnum = usb_gadget_controller_number(gadget);
 	if (gcnum >= 0)
-		device_desc.bcdDevice = cpu_to_le16(0x0300 | gcnum);
+		/* Bump bcdDevice to 0x07xx so Windows enumerates CDC-NCM composite fresh */
+		device_desc.bcdDevice = cpu_to_le16(0x0700 | gcnum);
 	else {
 		/* We assume that can_support_ecm() tells the truth;
 		 * but if the controller isn't recognized at all then
@@ -319,7 +357,7 @@ static int __init eth_bind(struct usb_composite_dev *cdev)
 				gadget->name,
 				eth_config_driver.label);
 		device_desc.bcdDevice =
-			cpu_to_le16(0x0300 | 0x0099);
+			cpu_to_le16(0x0700 | 0x0099);
 	}
 
 
@@ -327,10 +365,8 @@ static int __init eth_bind(struct usb_composite_dev *cdev)
 	 * contents can be overridden by the composite_dev glue.
 	 */
 
-	/* device descriptor strings: manufacturer, product */
-	snprintf(manufacturer, sizeof manufacturer, "%s %s with %s",
-		init_utsname()->sysname, init_utsname()->release,
-		gadget->name);
+	/* device descriptor strings: manufacturer, product, serial */
+	snprintf(manufacturer, sizeof manufacturer, "RetroFW");
 	status = usb_string_id(cdev);
 	if (status < 0)
 		goto fail;
@@ -343,16 +379,24 @@ static int __init eth_bind(struct usb_composite_dev *cdev)
 	strings_dev[STRING_PRODUCT_IDX].id = status;
 	device_desc.iProduct = status;
 
-	/* register our configuration(s); RNDIS first, if it's used */
+	status = usb_string_id(cdev);
+	if (status < 0)
+		goto fail;
+	strings_dev[STRING_SERIAL_IDX].id = status;
+	device_desc.iSerialNumber = status;
+
+	/* Register SINGLE configuration so Windows usbccgp.sys always loads!
+	 * RNDIS + RO-MSC works natively on Windows 10/11 (x64 & ARM64) AND Linux (rndis_host).
+	 */
 	if (has_rndis()) {
 		status = usb_add_config(cdev, &rndis_config_driver);
 		if (status < 0)
 			goto fail;
+	} else {
+		status = usb_add_config(cdev, &eth_config_driver);
+		if (status < 0)
+			goto fail;
 	}
-
-	status = usb_add_config(cdev, &eth_config_driver);
-	if (status < 0)
-		goto fail;
 
 	dev_info(&gadget->dev, "%s, version: " DRIVER_VERSION "\n",
 			DRIVER_DESC);
@@ -360,12 +404,14 @@ static int __init eth_bind(struct usb_composite_dev *cdev)
 	return 0;
 
 fail:
+	ro_msc_free_image();
 	gether_cleanup();
 	return status;
 }
 
 static int __exit eth_unbind(struct usb_composite_dev *cdev)
 {
+	ro_msc_free_image();
 	gether_cleanup();
 	return 0;
 }
