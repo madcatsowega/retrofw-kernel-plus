@@ -169,6 +169,7 @@ static int cgm_read_proc (char *page, char **start, off_t off,
 			div[__cpm_get_pdiv()]
 		);
 	len += sprintf (page+len, "PLL Freq        : %3d.%02d MHz\n", TO_MHZ(cpm_get_pllout()));
+	len += sprintf (page+len, "PLL1 Freq       : %3d.%02d MHz (CPPCR1=0x%08x)\n", TO_MHZ(cpm_get_pllout1()), REG_CPM_CPPCR1);
 	len += sprintf (page+len, "CCLK            : %3d.%02d MHz\n", TO_MHZ(cpm_get_clock(CGU_CCLK)));
 	len += sprintf (page+len, "HCLK            : %3d.%02d MHz\n", TO_MHZ(cpm_get_clock(CGU_HCLK)));
 	len += sprintf (page+len, "MCLK            : %3d.%02d MHz\n", TO_MHZ(cpm_get_clock(CGU_MCLK)));
@@ -215,9 +216,13 @@ static void jz_clock_capture_boot(void)
 	jz_boot_mclk_mhz = cpm_get_clock(CGU_MCLK) / 1000000;
 	if (jz_boot_mclk_mhz < 60 || jz_boot_mclk_mhz > 200)
 		jz_boot_mclk_mhz = 132;
-	jz_boot_pixclk_hz = cpm_get_clock(CGU_LPCLK);
-	if (jz_boot_pixclk_hz < 1000000 || jz_boot_pixclk_hz > 100000000)
+	if (!(REG_CPM_LPCDR & LPCDR_LPCS)) {
+		jz_boot_pixclk_hz = cpm_get_clock(CGU_LPCLK);
+		if (jz_boot_pixclk_hz < 1000000 || jz_boot_pixclk_hz > 100000000)
+			jz_boot_pixclk_hz = 35200000;
+	} else {
 		jz_boot_pixclk_hz = 35200000;
+	}
 	jz_boot_refcnt_con = (REG_DDRC_REFCNT & DDRC_REFCNT_CON_MASK) >> DDRC_REFCNT_CON_BIT;
 	jz_boot_refcnt_low = REG_DDRC_REFCNT & ~(DDRC_REFCNT_CON_MASK | DDRC_REFCNT_CNT_MASK);
 	if (jz_boot_refcnt_con == 0)
@@ -234,50 +239,84 @@ static void jz_clock_apply_refcnt_mclk(unsigned int target_mclk_mhz)
 	REG_DDRC_REFCNT = (con << DDRC_REFCNT_CON_BIT) | jz_boot_refcnt_low;
 }
 
-static void jz_clock_write_cpccr(unsigned int cpccr)
+static noinline void jz_clock_write_cpccr(unsigned int cpccr)
 {
+	unsigned int addr = CPM_CPCCR;
 	unsigned int tmp = 0, wait = 256;
 
 	cpccr |= CPCCR_CE;
+	/* Pre-warm critical section into L1 I-cache (cache 0x14 = Fill_I) so ZERO
+	 * DDR2 instruction fetches occur while bus/MCLK dividers are changing. */
 	__asm__ __volatile__(
 		".set noreorder\n\t"
+		"la    %3, 1f\n\t"
+		"cache 0x14, 0(%3)\n\t"
+		"cache 0x14, 32(%3)\n\t"
+		"cache 0x14, 64(%3)\n\t"
+		"sync\n\t"
+		"b     1f\n\t"
+		"nop\n\t"
 		".align 5\n\t"
-		"sw %1, 0(%0)\n\t"
-		"li %3, 0\n\t"
 		"1:\n\t"
-		"bne %3, %2, 1b\n\t"
+		"sw    %1, 0(%0)\n\t"
+		"li    %3, 0\n\t"
+		"2:\n\t"
+		"bne   %3, %2, 2b\n\t"
 		"addiu %3, %3, 1\n\t"
+		"sync\n\t"
 		"nop\n\t"
 		"nop\n\t"
 		"nop\n\t"
 		"nop\n\t"
 		".set reorder\n\t"
+		: "+r" (addr), "+r" (cpccr), "+r" (wait), "=&r" (tmp)
 		:
-		: "r" (CPM_CPCCR), "r" (cpccr), "r" (wait), "r" (tmp)
 		: "memory");
 }
 
-static void jz_clock_write_cppcr0(unsigned int cppcr)
+static noinline void jz_clock_write_cppcr0(unsigned int cppcr)
 {
+	unsigned int addr = CPM_CPPCR0;
 	unsigned int timeout = 100000;
+	unsigned int tmp = 0;
 
+	/* Pre-warm the entire CPPCR0 write + PLLS poll + post-lock settle loop into
+	 * L1 I-cache (cache 0x14 = Fill_I) so ZERO DDR2 instruction fetches happen
+	 * while PLL0 is unlocked and relocking! */
 	__asm__ __volatile__(
 		".set noreorder\n\t"
+		"la    %2, 1f\n\t"
+		"cache 0x14, 0(%2)\n\t"
+		"cache 0x14, 32(%2)\n\t"
+		"cache 0x14, 64(%2)\n\t"
+		"cache 0x14, 96(%2)\n\t"
+		"sync\n\t"
+		"b     1f\n\t"
+		"nop\n\t"
 		".align 5\n\t"
-		"sw %1, 0(%0)\n\t"
+		"1:\n\t"
+		"sw    %3, 0(%0)\n\t"
 		"nop\n\t"
 		"nop\n\t"
 		"nop\n\t"
 		"nop\n\t"
+		"2:\n\t"
+		"lw    %2, 0(%0)\n\t"
+		"andi  %2, %2, %4\n\t"
+		"bnez  %2, 3f\n\t"
+		"addiu %1, %1, -1\n\t"
+		"bnez  %1, 2b\n\t"
 		"nop\n\t"
-		"nop\n\t"
+		"3:\n\t"
+		"li    %2, 256\n\t"
+		"4:\n\t"
+		"bnez  %2, 4b\n\t"
+		"addiu %2, %2, -1\n\t"
+		"sync\n\t"
 		".set reorder\n\t"
-		:
-		: "r" (CPM_CPPCR0), "r" (cppcr)
+		: "+r" (addr), "+r" (timeout), "=&r" (tmp)
+		: "r" (cppcr), "i" (CPPCR0_PLLS)
 		: "memory");
-
-	while (!(REG_CPM_CPPCR0 & CPPCR0_PLLS) && --timeout)
-		;
 }
 
 static unsigned int jz_clock_oc_cpccr(void)
@@ -306,8 +345,9 @@ static int jz_clock_set_mhz(unsigned int req_mhz)
 
 	jz_clock_capture_boot();
 
-	/* Do not alter PLL0 while TV-out is active */
-	if (REG_CPM_LPCDR & LPCDR_LTCS)
+	/* Block PLL0 changes only if TV-out is active AND still sourced from PLL0 (LPCS=0).
+	 * When TV-out runs from independent PLL1 (LPCS=1), CPU PLL0 can scale freely! */
+	if ((REG_CPM_LPCDR & LPCDR_LTCS) && !(REG_CPM_LPCDR & LPCDR_LPCS))
 		return -EBUSY;
 
 	if (req_mhz < 240)
@@ -375,15 +415,18 @@ static int jz_clock_set_mhz(unsigned int req_mhz)
 			jz_clock_apply_refcnt_mclk(new_mclk);
 	}
 
-	/* Keep LCD pixel clock locked to boot panel refresh rate (~60 Hz) */
-	pll_for_pix = (REG_CPM_CPCCR & CPCCR_PCS) ? (new_mhz * 1000000) : (new_mhz * 500000);
-	new_div = (pll_for_pix + (jz_boot_pixclk_hz / 2)) / jz_boot_pixclk_hz;
-	if (new_div < 1)
-		new_div = 1;
-	if (new_div > 0x800)
-		new_div = 0x800;
-	__cpm_set_pixdiv(new_div - 1);
-	REG_CPM_CPCCR |= CPCCR_CE;
+	/* Keep LCD pixel clock locked to boot panel refresh rate (~60 Hz) when LPCDR uses PLL0.
+	 * When TV-out is active on independent PLL1 (LPCS=1), leave LPCDR untouched (27.000 MHz). */
+	if (!(REG_CPM_LPCDR & LPCDR_LPCS)) {
+		pll_for_pix = (REG_CPM_CPCCR & CPCCR_PCS) ? (new_mhz * 1000000) : (new_mhz * 500000);
+		new_div = (pll_for_pix + (jz_boot_pixclk_hz / 2)) / jz_boot_pixclk_hz;
+		if (new_div < 1)
+			new_div = 1;
+		if (new_div > 0x800)
+			new_div = 0x800;
+		__cpm_set_pixdiv(new_div - 1);
+		REG_CPM_CPCCR |= CPCCR_CE;
+	}
 
 	jz_clocks.cclk = cpm_get_clock(CGU_CCLK);
 	jz_clocks.hclk = cpm_get_clock(CGU_HCLK);
@@ -408,8 +451,15 @@ static int clock_read_proc(char *page, char **start, off_t off,
 	len += sprintf(page + len, "HCLK: %3d.%02d MHz\n", TO_MHZ(cpm_get_clock(CGU_HCLK)));
 	len += sprintf(page + len, "MCLK: %3d.%02d MHz (REFCNT=0x%08x)\n",
 		       TO_MHZ(cpm_get_clock(CGU_MCLK)), REG_DDRC_REFCNT);
-	len += sprintf(page + len, "PIX:  %3d.%02d KHz (target %u KHz)\n",
-		       TO_KHZ(cpm_get_clock(CGU_LPCLK)), jz_boot_pixclk_hz / 1000);
+	if (REG_CPM_LPCDR & LPCDR_LTCS) {
+		len += sprintf(page + len, "TVE:  %3d.%02d KHz (%s, PLL1 %3d.%02d MHz)\n",
+			       TO_KHZ(cpm_get_clock(CGU_TVECLK)),
+			       (REG_CPM_LPCDR & LPCDR_LPCS) ? "PLL1 decoupled" : "PLL0 locked",
+			       TO_MHZ(cpm_get_pllout1()));
+	} else {
+		len += sprintf(page + len, "PIX:  %3d.%02d KHz (target %u KHz)\n",
+			       TO_KHZ(cpm_get_clock(CGU_LPCLK)), jz_boot_pixclk_hz / 1000);
+	}
 	*eof = 1;
 	return len;
 }

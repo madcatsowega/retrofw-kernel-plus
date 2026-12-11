@@ -1306,6 +1306,45 @@ static void jz4760fb_foreground_resize(struct jz4760lcd_info *lcd_info)
 	}
 }
 
+#ifdef CONFIG_FB_JZ4760_TVE
+/*
+ * Decouple TVE 27.000 MHz clock from CPU PLL0 using independent PLL1:
+ *   EXTAL (12 MHz), PLL1M=63 (m=126), PLL1N=4, PLL1OD=0 (no=1) -> 378.000 MHz
+ *   TVECLK = 378 MHz / 14 = exact 27.000000 MHz via LPCDR_LTCS | LPCDR_LPCS
+ * Keeps Vivante GC200 safely at 189 MHz (PLL1 / 2) and leaves PLL0 (CPU)
+ * completely free to scale across 240..816 MHz during TV-out.
+ */
+#define JZ_TVE_PLL1_CFG_MASK (CPPCR1_PLL1M_MASK | CPPCR1_PLL1N_MASK | \
+			      CPPCR1_PLL1OD_MASK | CPPCR1_P1SCS | CPPCR1_P1SDIV_MASK)
+#define JZ_TVE_PLL1_CFG      ((63U << CPPCR1_PLL1M_LSB) | \
+			      (4U << CPPCR1_PLL1N_LSB) | \
+			      (0U << CPPCR1_PLL1OD_LSB))
+static unsigned int jz_boot_cppcr1;
+
+static void jz_tve_set_pll1(unsigned int target_cfg)
+{
+	unsigned int cur = REG_CPM_CPPCR1;
+	unsigned int timeout;
+
+	target_cfg &= JZ_TVE_PLL1_CFG_MASK;
+	if ((cur & JZ_TVE_PLL1_CFG_MASK) == target_cfg &&
+	    (cur & (CPPCR1_PLL1EN | CPPCR1_PLL1ON | CPPCR1_LOCK)) ==
+	    (CPPCR1_PLL1EN | CPPCR1_PLL1ON | CPPCR1_LOCK))
+		return;
+
+	/* Disable PLL1, load new M/N/OD, re-enable and wait for hardware lock */
+	OUTREG32(CPM_CPPCR1, target_cfg);
+	udelay(10);
+	OUTREG32(CPM_CPPCR1, target_cfg | CPPCR1_PLL1EN);
+	timeout = 100000;
+	while (!(REG_CPM_CPPCR1 & CPPCR1_PLL1ON) && --timeout)
+		;
+	timeout = 100000;
+	while (!(REG_CPM_CPPCR1 & CPPCR1_LOCK) && --timeout)
+		;
+}
+#endif
+
 static void jz4760fb_change_clock(struct jz4760lcd_info *lcd_info)
 {
 	D("");
@@ -1321,22 +1360,29 @@ static void jz4760fb_change_clock(struct jz4760lcd_info *lcd_info)
 	// __cpm_stop_lcd();
 
 #ifdef CONFIG_FB_JZ4760_TVE
-	/********* In TVE mode PCLK = 27MHz ***********/
+	/********* In TVE mode PCLK = 27.000 MHz from independent PLL1 ***********/
 	if (lcd_info->panel.cfg & LCD_CFG_TVEN)
 	{ /* LCDC output to TVE */
-	   	// __cpm_stop_tve();
-		OUTREG32(CPM_CPPCR0, ((90 << CPPCR0_PLLM_LSB) | (2 << CPPCR0_PLLN_LSB) | (1 << CPPCR0_PLLOD_LSB) | (0x20 << CPPCR0_PLLST_LSB) | CPPCR0_PLLEN));
-		REG_CPM_LPCDR |= LPCDR_LTCS;
+		unsigned int pll1_hz;
+
+		if (!jz_boot_cppcr1)
+			jz_boot_cppcr1 = REG_CPM_CPPCR1 & JZ_TVE_PLL1_CFG_MASK;
+
+		/* Lock PLL1 at 378.000 MHz BEFORE switching LPCDR mux to PLL1 */
+		jz_tve_set_pll1(JZ_TVE_PLL1_CFG);
+		pll1_hz = cpm_get_pllout1();
+
 		pclk = 27000000;
-		fclk = __cpm_get_pllout2() / pclk; /* pclk */
+		fclk = (pll1_hz + (pclk / 2)) / pclk; /* 378 MHz / 27 MHz = 14 */
+		if (fclk < 1)
+			fclk = 1;
 		fclk--;
-		__cpm_set_pixdiv(fclk);
-		// __cpm_start_tve();
+		if (fclk > LPCDR_PIXDIV_MASK)
+			fclk = LPCDR_PIXDIV_MASK;
 
-		D("REG_CPM_LPCDR = 0x%08x", REG_CPM_LPCDR);
-		__cpm_select_pixclk_tve();
-
+		OUTREG32(CPM_LPCDR, LPCDR_LTCS | LPCDR_LPCS | fclk);
 		REG_CPM_CPCCR |= CPCCR_CE; /* update divide */
+		D("TVE PLL1=%u Hz, REG_CPM_LPCDR = 0x%08x", pll1_hz, REG_CPM_LPCDR);
 	}
 	else
 #endif /* CONFIG_FB_JZ4760_TVE */
@@ -1350,6 +1396,8 @@ static void jz4760fb_change_clock(struct jz4760lcd_info *lcd_info)
 		}
 
 		fclk = __cpm_get_pllout2() / pclk; /* pclk */
+		if (fclk < 1)
+			fclk = 1;
 		fclk--;
 
 		D("ratio: fclk = %d", fclk);
@@ -1358,16 +1406,22 @@ static void jz4760fb_change_clock(struct jz4760lcd_info *lcd_info)
 			fclk = 0x7ff;
 		}
 
-		__cpm_set_pixdiv(fclk);
+		/* Clear both LPCDR_LTCS (TVE) and LPCDR_LPCS (PLL1) so LCD uses PLL0 */
+		OUTREG32(CPM_LPCDR, fclk & LPCDR_PIXDIV_MASK);
 		D("REG_CPM_LPCDR = 0x%08x", REG_CPM_LPCDR);
-		__cpm_select_pixclk_lcd();
 		REG_CPM_CPCCR |= CPCCR_CE; /* update divide */
+
+#ifdef CONFIG_FB_JZ4760_TVE
+		/* Restore factory PLL1 frequency (e.g. 394.29 MHz for GC200) after switching LPCDR back to PLL0 */
+		if (jz_boot_cppcr1)
+			jz_tve_set_pll1(jz_boot_cppcr1);
+#endif
 	}
 
 	D("REG_CPM_LPCDR = 0x%08x", REG_CPM_LPCDR);
 	D("REG_CPM_CPCCR = 0x%08x", REG_CPM_CPCCR);
 
-	jz_clocks.pixclk = __cpm_get_pixclk();
+	jz_clocks.pixclk = cpm_get_clock(CGU_LPCLK);
 	D("[LCDC] PixClock: %d", jz_clocks.pixclk);
 	// __cpm_start_lcd();
 	// udelay(1000);
