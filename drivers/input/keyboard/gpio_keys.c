@@ -100,6 +100,18 @@ extern void jz4760fb_set_backlight_level(int n);
 #endif
 int backlight_value;
 int key_mode;
+int backlight_key_mode; /* 0 = kernel brightness step, 1 = userspace QAM button */
+int power_key_mode;     /* 0 = kernel 1s sleep, 1 = userspace KEY_POWER on 1s hold (>4s hard poweroff always active) */
+static int power_key_emitted;
+
+void jz_gpio_keys_set_qam_mode(int enabled)
+{
+	backlight_key_mode = enabled ? 1 : 0;
+	power_key_mode = enabled ? 1 : 0;
+	if (!enabled)
+		power_key_emitted = 0;
+}
+EXPORT_SYMBOL(jz_gpio_keys_set_qam_mode);
 
 static void jz_kbd_poll(struct input_polled_dev *dev)
 {
@@ -132,7 +144,7 @@ static void jz_kbd_poll(struct input_polled_dev *dev)
 // #endif
 
 #ifdef GPIO_BACKLIGHT
-	if (key_mode != 3 && s & (1 << GPIO_BACKLIGHT) && !kbd->backlight_state) {
+	if (!backlight_key_mode && key_mode != 3 && s & (1 << GPIO_BACKLIGHT) && !kbd->backlight_state) {
 		backlight_value = jz4760fb_get_backlight_level();
 		if (!backlight_value) return;
 		if (backlight_value < 5) backlight_value = 5;
@@ -144,7 +156,7 @@ static void jz_kbd_poll(struct input_polled_dev *dev)
 		}
 		jz4760fb_set_backlight_level(backlight_value);
 	}
-	kbd->backlight_state = s; /* Update current backlight button state */
+	kbd->backlight_state = s & (1 << GPIO_BACKLIGHT); /* Update current backlight button state */
 #endif
 
 #ifdef SYSRQ_ALT
@@ -232,6 +244,13 @@ static void jz_kbd_poll(struct input_polled_dev *dev)
 			handle_sysrq('o', NULL); /* Immediate poweroff */
 		}
 	#ifdef CONFIG_PM
+		else if (power_key_mode) {
+			if (kbd->power_count > SLEEP_COUNT && !power_key_emitted) {
+				power_key_emitted = 1;
+				input_report_key(input, KEY_POWER, 1);
+				input_sync(input);
+			}
+		}
 		else if (kbd->power_count > SLEEP_COUNT && backlight_value > 0) {
 			while (backlight_value-- > 0) {
 				__lcd_set_backlight_level(backlight_value);
@@ -270,7 +289,19 @@ static void jz_kbd_poll(struct input_polled_dev *dev)
 		}
 
 	#ifdef CONFIG_PM
-		if (kbd->power_count > SLEEP_COUNT && kbd->power_count < REBOOT_COUNT) {
+		if (power_key_mode) {
+			if (power_key_emitted) {
+				power_key_emitted = 0;
+				input_report_key(input, KEY_POWER, 0);
+				input_sync(input);
+			} else if (kbd->power_count > 0) {
+				input_report_key(input, jz_button[GPIO_POWER].ncode, 1);
+				input_sync(input);
+				mdelay(40);
+				input_report_key(input, jz_button[GPIO_POWER].ncode, 0);
+				input_sync(input);
+			}
+		} else if (kbd->power_count > SLEEP_COUNT && kbd->power_count < REBOOT_COUNT) {
 			handle_sysrq('s', NULL); /* Force sync */
 			jz_pm_sleep();
 			backlight_value = jz4760fb_get_backlight_level();
@@ -285,6 +316,8 @@ static void jz_kbd_poll(struct input_polled_dev *dev)
 		kbd->normal_state = s; /* Update current normal button state */
 		kbd->power_state = s & (1 << GPIO_POWER); /* Update power slider state */
 		kbd->special_state = s & (1 << GPIO_SPECIAL); /* Update special state */
+		if (x)
+			input_sync(input);
 	}
 
 	/* Synchronize input if any keycodes sent */
@@ -300,6 +333,30 @@ static int jz_key_mode_read_proc(char *page, char **start, off_t off, int count,
 static int jz_key_mode_write_proc(struct file *file, const char *buffer, unsigned long count, void *data)
 {
 	key_mode = simple_strtol(buffer, 0, 10);
+	return count;
+}
+
+static int jz_backlight_key_read_proc(char *page, char **start, off_t off, int count, int *eof, void *data)
+{
+	return sprintf(page, "%d\n", backlight_key_mode);
+}
+
+static int jz_backlight_key_write_proc(struct file *file, const char *buffer, unsigned long count, void *data)
+{
+	backlight_key_mode = simple_strtol(buffer, 0, 10) ? 1 : 0;
+	return count;
+}
+
+static int jz_power_key_read_proc(char *page, char **start, off_t off, int count, int *eof, void *data)
+{
+	return sprintf(page, "%d\n", power_key_mode);
+}
+
+static int jz_power_key_write_proc(struct file *file, const char *buffer, unsigned long count, void *data)
+{
+	power_key_mode = simple_strtol(buffer, 0, 10) ? 1 : 0;
+	if (!power_key_mode)
+		power_key_emitted = 0;
 	return count;
 }
 
@@ -380,6 +437,16 @@ static int __init jz_kbd_init(void)
 	if (res) {
 		res->read_proc = jz_key_mode_read_proc;
 		res->write_proc = jz_key_mode_write_proc;
+	}
+	res = create_proc_entry("jz/backlight_key", 0, NULL);
+	if (res) {
+		res->read_proc = jz_backlight_key_read_proc;
+		res->write_proc = jz_backlight_key_write_proc;
+	}
+	res = create_proc_entry("jz/power_key", 0, NULL);
+	if (res) {
+		res->read_proc = jz_power_key_read_proc;
+		res->write_proc = jz_power_key_write_proc;
 	}
 
 	return 0;

@@ -85,6 +85,26 @@ struct YuvStride default_stride = {};
 
 static int ipu_initialized = 0;
 static unsigned int fb_w, fb_h;
+uint32_t ipu_filter = 0; /* 0=Smooth(Bilinear), 1=Crisp(Sharp-Bilinear), 2=Sharp(Nearest) */
+EXPORT_SYMBOL(ipu_filter);
+
+static unsigned int apply_ipu_filter_coef(unsigned int coef, int is_vertical, int srcN, int dstM)
+{
+    int d, s;
+    if (ipu_filter == 2) {
+        return (coef >= 256) ? 512 : 0;
+    }
+    if (ipu_filter == 1) {
+        if (is_vertical && dstM == 2 && srcN == 1)
+            return 512;
+        d = (int)coef - 256;
+        s = 256 + (d * 5) / 2;
+        if (s < 0) s = 0;
+        if (s > 512) s = 512;
+        return (unsigned int)s;
+    }
+    return coef;
+}
 
 static img_param_t *settings;
 static struct Ration2m ratios[IPU_LUT_LEN * IPU_LUT_LEN];
@@ -264,10 +284,10 @@ static int set_ipu_buffer(void)
     return 0;
 }
 
-static void initialize_lookup_upscale(int srcN, int dstM, rsz_lut table[])
+static void initialize_lookup_upscale(int srcN, int dstM, int is_vertical, rsz_lut table[])
 {
     int i, tick;
-    unsigned int w_coef, factor1, factor2;
+    unsigned int w_coef, factor1, factor2, raw_coef;
     
     for(i = 0, tick = 0; i < dstM; i++) 
     {
@@ -275,7 +295,8 @@ static void initialize_lookup_upscale(int srcN, int dstM, rsz_lut table[])
         factor2 = factor1 - (factor1 / IPU_RATIO_MUL * IPU_RATIO_MUL);
         w_coef = IPU_RATIO_MUL - factor2;
 
-        table[i].coef = (unsigned int)(512 * w_coef / IPU_RATIO_MUL) & W_COEF0_MSK;
+        raw_coef = (unsigned int)(512 * w_coef / IPU_RATIO_MUL);
+        table[i].coef = apply_ipu_filter_coef(raw_coef, is_vertical, srcN, dstM) & W_COEF0_MSK;
         table[i].out_n = 1;
 
         if(tick <= factor1) 
@@ -342,9 +363,9 @@ static void initialize_lookup_downscale(int srcN, int dstM, rsz_lut table[])
     }
 }
 
-static void initialize_lookup(int srcN, int dstM, int upscale, rsz_lut table[])
+static void initialize_lookup(int srcN, int dstM, int upscale, int is_vertical, rsz_lut table[])
 {
-    if(upscale) initialize_lookup_upscale(srcN, dstM, table);
+    if(upscale) initialize_lookup_upscale(srcN, dstM, is_vertical, table);
     else initialize_lookup_downscale(srcN, dstM, table);
 }
 
@@ -430,8 +451,8 @@ static void configure_resize(void)
     width_points = upscale_w ? ratios[selected_w].m : ratios[selected_w].n;
     height_points = upscale_h ? ratios[selected_h].m : ratios[selected_h].n;
 
-    initialize_lookup(ratios[selected_w].n, ratios[selected_w].m, upscale_w, horiz_lut);
-    initialize_lookup(ratios[selected_h].n, ratios[selected_h].m, upscale_h, vert_lut);
+    initialize_lookup(ratios[selected_w].n, ratios[selected_w].m, upscale_w, 0, horiz_lut);
+    initialize_lookup(ratios[selected_h].n, ratios[selected_h].m, upscale_h, 1, vert_lut);
 
     hcoef_count = compute_lookup(horiz_lut, hoft_table, hcoef_table, width_points);
     vcoef_count = compute_lookup(vert_lut, voft_table, vcoef_table, height_points);

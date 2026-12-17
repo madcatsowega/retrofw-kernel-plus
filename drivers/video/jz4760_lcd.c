@@ -36,6 +36,9 @@
 #include <linux/init.h>
 #include <linux/dma-mapping.h>
 #include <linux/platform_device.h>
+#include <linux/miscdevice.h>
+#include <linux/mutex.h>
+#include <linux/jz_osd0.h>
 
 #include <asm/irq.h>
 #include <asm/pgtable.h>
@@ -98,8 +101,56 @@ bool clear_fb, fg0_lock = true;
 bool vsync_on = 1;
 #endif
 uint32_t vsync_count;
+uint32_t fb_flip_count;
 uint32_t ipu_ratio = 1;
 uint32_t tve_mode = 0;
+extern uint32_t ipu_filter;
+
+static DEFINE_MUTEX(fg0_user_lock);
+static bool fg0_user_owned = false;
+static struct jz_osd0_state fg0_user_state = {
+	.enabled = 0,
+	.alpha_en = 0,
+	.alpha = 0xff,
+	.colorkey_en = 1,
+	.colorkey_rgb = 0x000000,
+};
+
+extern void jz_gpio_keys_set_qam_mode(int enabled) __attribute__((weak));
+
+static void jz4760fb_osd_wait_ready(void)
+{
+	int tries = 10000;
+	while (((REG_LCD_OSDS & LCD_OSDS_READY) != 1) && --tries > 0)
+		udelay(2);
+}
+
+static void jz4760fb_apply_fg0_state(void)
+{
+	unsigned short osdc;
+
+	if (fg0_lock)
+		return;
+
+	REG_LCD_KEY0 = (fg0_user_state.colorkey_en ? LCD_KEY_KEYEN : 0) |
+		       (fg0_user_state.colorkey_rgb & 0x00FFFFFF);
+	REG_LCD_ALPHA = fg0_user_state.alpha;
+
+	osdc = REG_LCD_OSDC;
+	osdc &= ~LCD_OSDC_ALPHAMD; /* 0 = global alpha from REG_LCD_ALPHA */
+	if (fg0_user_state.alpha_en)
+		osdc |= LCD_OSDC_ALPHAEN;
+	else
+		osdc &= ~LCD_OSDC_ALPHAEN;
+	REG_LCD_OSDC = osdc;
+
+	__lcd_osd_change_size();
+	if (fg0_user_state.enabled && !tve_mode)
+		__lcd_enable_f0();
+	else
+		__lcd_disable_f0();
+	jz4760fb_osd_wait_ready();
+}
 
 spinlock_t lock;
 wait_queue_head_t wait_vsync;
@@ -121,13 +172,13 @@ EXPORT_SYMBOL(get_lcd_height);
 
 void fg0_enable(bool show)
 {
-	if (fg0_lock) return;
+	if (fg0_lock || fg0_user_owned) return;
 	__lcd_osd_change_size();
 	if (show)
 		__lcd_enable_f0();
 	else
 		__lcd_disable_f0();
-	while ((REG_LCD_OSDS & LCD_OSDS_READY) != 1);
+	jz4760fb_osd_wait_ready();
 }
 EXPORT_SYMBOL(fg0_enable);
 
@@ -635,6 +686,7 @@ static void jz4760fb_fg0_init(void)
 	if (fg0_databuf == NULL) fg0_databuf = alloc_pages_exact(size, GFP_KERNEL);
 
 	memset(fg0_databuf, 0x00, size);
+	dma_cache_wback_inv((unsigned long)fg0_databuf, size);
 
 	size = LCD_SCREEN_H << 16 | LCD_SCREEN_W;
 
@@ -645,7 +697,9 @@ static void jz4760fb_fg0_init(void)
 	fg0_desc->offsize    = 0;
 	fg0_desc->page_width = 0;
 	fg0_desc->desc_size  = size;
+	dma_cache_wback((unsigned long)fg0_desc, sizeof(*fg0_desc));
 
+	REG_LCD_XYP0 = 0;
 	REG_LCD_DA0 = virt_to_phys(fg0_desc);
 	REG_LCD_SIZE0 = size;
 }
@@ -741,9 +795,16 @@ static int jz4760fb_set_par(struct fb_info *info)
 
 	if (!tve_mode) {
 		fg0_lock = 0;
-		fg0_enable(false);
 		if (fg0_databuf == NULL) jz4760fb_fg0_init();
-		fg0_draw(battery_empty, battery_empty_w, battery_empty_h, 2, 2);
+		if (fg0_user_owned) {
+			REG_LCD_XYP0 = 0;
+			REG_LCD_DA0 = virt_to_phys(fg0_desc);
+			REG_LCD_SIZE0 = (LCD_SCREEN_H << 16) | LCD_SCREEN_W;
+			jz4760fb_apply_fg0_state();
+		} else {
+			fg0_enable(false);
+			fg0_draw(battery_empty, battery_empty_w, battery_empty_h, 2, 2);
+		}
 	}
 
 	if (clear_fb) {
@@ -804,6 +865,7 @@ static int jz4760fb_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 		return -EINVAL;
 
 	spin_lock_irq(&lock);
+	fb_flip_count++;
 	frame_yoffset = var->yoffset * cfb->fb.fix.line_length;
 
 #ifdef VSYNC_OPTION
@@ -1725,6 +1787,26 @@ static int jz_ipu_ratio_write_proc(struct file *file, const char *buffer, unsign
 	return count;
 }
 
+static int jz_ipu_filter_read_proc(char *page, char **start, off_t off, int count, int *eof, void *data)
+{
+	return sprintf(page, "%u\n", ipu_filter);
+}
+
+static int jz_ipu_filter_write_proc(struct file *file, const char *buffer, unsigned long count, void *data)
+{
+	unsigned long v = simple_strtoul(buffer, 0, 10);
+	bool saved_clear;
+	if (v > 2) v = 2;
+	ipu_filter = (uint32_t)v;
+	if (jz4760fb_info && !tve_mode) {
+		saved_clear = clear_fb;
+		clear_fb = false;
+		jz4760fb_set_par(&jz4760fb_info->fb);
+		clear_fb = saved_clear;
+	}
+	return count;
+}
+
 #ifdef VSYNC_OPTION
 static int jz_vsync_read_proc(char *page, char **start, off_t off, int count, int *eof, void *data)
 {
@@ -1792,6 +1874,181 @@ static int jz_tvout_write_proc(struct file *file, const char *buffer, unsigned l
 }
 #endif // CONFIG_FB_JZ4760_TVE
 
+/*
+ * /dev/jz_osd0 - Userspace Hardware Dual-OSD (FG0) overlay interface
+ */
+static int jz_osd0_open(struct inode *inode, struct file *filp)
+{
+	unsigned int size;
+
+	mutex_lock(&fg0_user_lock);
+	if (fg0_user_owned) {
+		mutex_unlock(&fg0_user_lock);
+		return -EBUSY;
+	}
+	if (fg0_databuf == NULL)
+		jz4760fb_fg0_init();
+	if (fg0_databuf == NULL) {
+		mutex_unlock(&fg0_user_lock);
+		return -ENOMEM;
+	}
+
+	size = PAGE_ALIGN(LCD_SCREEN_W * LCD_SCREEN_H * 2);
+	memset(fg0_databuf, 0x00, size);
+	dma_cache_wback_inv((unsigned long)fg0_databuf, size);
+
+	fg0_user_state.enabled = 0;
+	fg0_user_state.alpha_en = 0;
+	fg0_user_state.alpha = 0xff;
+	fg0_user_state.colorkey_en = 1;
+	fg0_user_state.colorkey_rgb = 0x000000;
+	fg0_user_owned = true;
+	fg0_lock = 0;
+
+	REG_LCD_XYP0 = 0;
+	REG_LCD_DA0 = virt_to_phys(fg0_desc);
+	REG_LCD_SIZE0 = (LCD_SCREEN_H << 16) | LCD_SCREEN_W;
+	jz4760fb_apply_fg0_state();
+
+	mutex_unlock(&fg0_user_lock);
+	return 0;
+}
+
+static int jz_osd0_release(struct inode *inode, struct file *filp)
+{
+	unsigned int size;
+
+	mutex_lock(&fg0_user_lock);
+	if (fg0_databuf) {
+		size = PAGE_ALIGN(LCD_SCREEN_W * LCD_SCREEN_H * 2);
+		memset(fg0_databuf, 0x00, size);
+		dma_cache_wback_inv((unsigned long)fg0_databuf, size);
+	}
+	fg0_user_state.enabled = 0;
+	fg0_user_state.alpha_en = 0;
+	fg0_user_state.alpha = 0xff;
+	fg0_user_state.colorkey_en = 1;
+	fg0_user_state.colorkey_rgb = 0x000000;
+	jz4760fb_apply_fg0_state();
+	fg0_user_owned = false;
+	mutex_unlock(&fg0_user_lock);
+
+	/* Failsafe: restore stock kernel brightness/power key behavior if daemon exits */
+	if (jz_gpio_keys_set_qam_mode)
+		jz_gpio_keys_set_qam_mode(0);
+
+	return 0;
+}
+
+static int jz_osd0_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	unsigned long map_size = vma->vm_end - vma->vm_start;
+	unsigned long buf_size = PAGE_ALIGN(LCD_SCREEN_W * LCD_SCREEN_H * 2);
+	unsigned long pfn;
+
+	if (!fg0_databuf)
+		return -ENODEV;
+	if (map_size > buf_size)
+		return -EINVAL;
+
+	pfn = virt_to_phys((void *)fg0_databuf) >> PAGE_SHIFT;
+	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+	vma->vm_flags |= VM_IO | VM_RESERVED;
+
+	if (remap_pfn_range(vma, vma->vm_start, pfn, map_size, vma->vm_page_prot))
+		return -EAGAIN;
+
+	return 0;
+}
+
+static long jz_osd0_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	void __user *argp = (void __user *)arg;
+
+	switch (cmd) {
+	case JZ_OSD0_IOC_GET_INFO: {
+		struct jz_osd0_info info;
+		memset(&info, 0, sizeof(info));
+		info.width = LCD_SCREEN_W;
+		info.height = LCD_SCREEN_H;
+		info.bpp = 16;
+		info.stride = LCD_SCREEN_W * 2;
+		info.size = PAGE_ALIGN(LCD_SCREEN_W * LCD_SCREEN_H * 2);
+		info.flip_count = fb_flip_count;
+		info.vsync_count = vsync_count;
+		info.ipu_ratio = ipu_ratio;
+		info.backlight = jz4760fb_info ? jz4760fb_info->backlight_level : 0;
+		info.tve_mode = tve_mode;
+		info.ipu_filter = ipu_filter;
+		if (copy_to_user(argp, &info, sizeof(info)))
+			return -EFAULT;
+		return 0;
+	}
+	case JZ_OSD0_IOC_SET_STATE: {
+		struct jz_osd0_state st;
+		if (copy_from_user(&st, argp, sizeof(st)))
+			return -EFAULT;
+		mutex_lock(&fg0_user_lock);
+		fg0_user_state = st;
+		jz4760fb_apply_fg0_state();
+		mutex_unlock(&fg0_user_lock);
+		return 0;
+	}
+	case JZ_OSD0_IOC_FLUSH: {
+		wmb();
+		return 0;
+	}
+	case JZ_OSD0_IOC_SET_IPU_RATIO: {
+		__u32 new_ratio;
+		bool saved_clear;
+		if (copy_from_user(&new_ratio, argp, sizeof(new_ratio)))
+			return -EFAULT;
+		if (new_ratio > 3)
+			return -EINVAL;
+		ipu_ratio = new_ratio;
+		if (jz4760fb_info && !tve_mode) {
+			saved_clear = clear_fb;
+			clear_fb = false;
+			jz4760fb_set_par(&jz4760fb_info->fb);
+			clear_fb = saved_clear;
+		}
+		return 0;
+	}
+	case JZ_OSD0_IOC_SET_IPU_FILTER: {
+		__u32 new_filter;
+		bool saved_clear;
+		if (copy_from_user(&new_filter, argp, sizeof(new_filter)))
+			return -EFAULT;
+		if (new_filter > 2)
+			return -EINVAL;
+		ipu_filter = new_filter;
+		if (jz4760fb_info && !tve_mode) {
+			saved_clear = clear_fb;
+			clear_fb = false;
+			jz4760fb_set_par(&jz4760fb_info->fb);
+			clear_fb = saved_clear;
+		}
+		return 0;
+	}
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations jz_osd0_fops = {
+	.owner          = THIS_MODULE,
+	.open           = jz_osd0_open,
+	.release        = jz_osd0_release,
+	.mmap           = jz_osd0_mmap,
+	.unlocked_ioctl = jz_osd0_ioctl,
+};
+
+static struct miscdevice jz_osd0_miscdev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name  = "jz_osd0",
+	.fops  = &jz_osd0_fops,
+};
+
 static int __devinit jz4760_fb_probe(struct platform_device *dev)
 {
 	D("");
@@ -1854,6 +2111,11 @@ static int __devinit jz4760_fb_probe(struct platform_device *dev)
 
 	ipu_update_address();
 
+	if (misc_register(&jz_osd0_miscdev) != 0)
+		printk(KERN_WARNING "jz4760_lcd: failed to register /dev/jz_osd0\n");
+	else
+		printk(KERN_INFO "jz4760_lcd: registered /dev/jz_osd0 hardware FG0 overlay\n");
+
 #if defined(JZ_FB_DEBUG)
 	mdelay(3000);
 #endif
@@ -1906,6 +2168,12 @@ static int __init jz4760_fb_init(void)
 	{
 		res->read_proc = jz_ipu_ratio_read_proc;
 		res->write_proc = jz_ipu_ratio_write_proc;
+	}
+	res = create_proc_entry("jz/ipu_filter", 0, NULL);
+	if (res)
+	{
+		res->read_proc = jz_ipu_filter_read_proc;
+		res->write_proc = jz_ipu_filter_write_proc;
 	}
 #ifdef CONFIG_FB_JZ4760_TVE
 	res = create_proc_entry("jz/tvout", 0, NULL);
